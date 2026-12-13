@@ -1,0 +1,87 @@
+name: release
+# Publication 100 % GitHub : Actions > release > Run workflow, puis saisir le numéro de version.
+# Les notes viennent du fichier RELEASE_NOTES.md (modifiable directement sur GitHub avant de lancer).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Numéro de version (ex. 0.9.0)'
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VITE_DISCORD_APP_ID: ${{ vars.DISCORD_APP_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vérifier la version
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Version invalide : $env:VERSION (attendu : 1.2.3)" }
+          gh release view "v$env:VERSION" *> $null
+          if ($LASTEXITCODE -eq 0) { throw "La release v$env:VERSION existe déjà." }
+          $global:LASTEXITCODE = 0
+      - name: Numéro de version dans les fichiers
+        shell: pwsh
+        run: |
+          function SetVer($f, $p) {
+            $path = Join-Path (Get-Location) $f
+            $t = [IO.File]::ReadAllText($path)
+            $r = New-Object System.Text.RegularExpressions.Regex($p, [System.Text.RegularExpressions.RegexOptions]::Multiline)
+            if (-not $r.IsMatch($t)) { throw "Version introuvable dans $f" }
+            $ev = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $env:VERSION + $m.Groups[2].Value }
+            [IO.File]::WriteAllText($path, $r.Replace($t, $ev, 1), (New-Object Text.UTF8Encoding($false)))
+          }
+          SetVer "src-tauri/tauri.conf.json" '("version"\s*:\s*")[^"]+(")'
+          SetVer "package.json" '("version"\s*:\s*")[^"]+(")'
+          SetVer "src-tauri/Cargo.toml" '(^version\s*=\s*")[^"]+(")'
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - run: npm ci
+      - run: npx tauri icon app-icon.png
+      - name: Notes de version
+        id: notes
+        shell: pwsh
+        run: |
+          $n = if (Test-Path RELEASE_NOTES.md) { Get-Content RELEASE_NOTES.md -Raw } else { "Nouvelle version." }
+          "body<<NOTES_EOF`n$n`nNOTES_EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'Nexora Code v__VERSION__'
+          releaseBody: ${{ steps.notes.outputs.body }}
+          releaseDraft: false
+          prerelease: false
+          args: --config src-tauri/tauri.release.conf.json
+      - name: Setup.exe à nom stable et zip portable
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Path src-tauri/target -Recurse -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $setup) { throw "Installateur introuvable" }
+          Copy-Item $setup.FullName "Nexora-Code-Setup.exe"
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item src-tauri/target/release/nexora-code.exe portable/Nexora.exe
+          New-Item portable/portable.flag -ItemType File | Out-Null
+          Compress-Archive -Path portable/* -DestinationPath "Nexora-Code-portable-v$env:VERSION.zip"
+          gh release upload "v$env:VERSION" "Nexora-Code-Setup.exe" "Nexora-Code-portable-v$env:VERSION.zip" --clobber
+      - name: Enregistrer le numéro de version dans le dépôt
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add src-tauri/tauri.conf.json package.json src-tauri/Cargo.toml
+          git commit -m "Version $env:VERSION"
+          git push

@@ -6,14 +6,16 @@ import { withReconnect, getSftp } from "./sftp";
 import { toast } from "./toast";
 import { _ } from "./translate";
 import { log } from "./log";
+import { safeFileName } from "./names";
+import { applyDefaults, watchConfig } from "./mcconfig";
 
 export interface Tab { path: string; name: string; dirty: boolean; }
-export interface DocsState { tabs: Tab[]; active: string | null; root: string | null; error: string | null; treeVersion: number; cwd: string | null; reveal: { path: string; n: number } | null; }
+export interface DocsState { tabs: Tab[]; active: string | null; root: string | null; error: string | null; treeVersion: number; cwd: string | null; reveal: { path: string; n: number } | null; goto: { path: string; line: number; col: number } | null; }
 interface Doc { model: monaco.editor.ITextModel; saved: number; remote?: { session: string; path: string; mtime: number | null }; }
 const docs = new Map<string, Doc>();
 const pending = new Set<string>();
 const subs = new Set<() => void>();
-let state: DocsState = { tabs: [], active: null, root: null, error: null, treeVersion: 0, cwd: null, reveal: null };
+let state: DocsState = { tabs: [], active: null, root: null, error: null, treeVersion: 0, cwd: null, reveal: null, goto: null };
 let restoring = true, lastSess = "";
 const set = (p: Partial<DocsState>) => { state = { ...state, ...p }; subs.forEach((f) => f()); if (!restoring) saveSession(); };
 export const getDocs = () => state;
@@ -34,7 +36,7 @@ export async function openFile(path: string) {
   pending.add(path);
   try {
     const text = await invoke<string>("read_file", { path });
-    const model = monaco.editor.createModel(text, undefined, monaco.Uri.file(path));
+    const model = monaco.editor.createModel(text, undefined, monaco.Uri.file(path)); applyDefaults(model); watchConfig(model);
     docs.set(path, { model, saved: model.getAlternativeVersionId() });
     model.onDidChangeContent(() => { const d = docs.get(path); if (d) { setDirty(path, model.getAlternativeVersionId() !== d.saved); scheduleAutoSave(path); } });
     set({ tabs: [...state.tabs, { path, name: basename(path), dirty: false }], active: path, error: null });
@@ -46,7 +48,7 @@ async function persist(path: string, force = false): Promise<void> {
   const d = docs.get(path); if (!d) return;
   try {
     if (d.remote) {
-      const r = await withReconnect(() => invoke<{ mtime: number | null }>("sftp_write", { session: d.remote!.session, path: d.remote!.path, content: d.model.getValue(), expectedMtime: d.remote!.mtime, force }), d.remote.session);
+      const r = await withReconnect(() => invoke<{ mtime: number | null }>("sftp_write", { session: d.remote!.session, path: d.remote!.path, content: d.model.getValue(), expectedMtime: d.remote!.mtime, force, backup: getSettings().backupOnSave }), d.remote.session);
       d.remote.mtime = r.mtime; log("info", _("Enregistré sur le serveur : {name}", { name: d.remote.path })); toast("success", _("Enregistré sur le serveur : {name}", { name: basename(d.remote.path) }));
     } else await invoke("write_file", { path, content: d.model.getValue() });
     d.saved = d.model.getAlternativeVersionId(); setDirty(path, false);
@@ -104,7 +106,7 @@ export function cycleTab(dir: 1 | -1) {
 }
 export async function createFile(name: string) {
   if (!state.root) return set({ error: "Ouvrez d’abord un dossier (Ctrl+O)." });
-  try { const dir = state.cwd ?? state.root; const path = await invoke<string>("create_file", { dir, name }); set({ treeVersion: state.treeVersion + 1, reveal: { path: dir, n: Date.now() } }); await openFile(path); }
+  try { const dir = state.cwd ?? state.root; const path = await invoke<string>("create_file", { dir, name: safeFileName(name).name }); set({ treeVersion: state.treeVersion + 1, reveal: { path: dir, n: Date.now() } }); await openFile(path); }
   catch (e) { set({ error: `Création impossible : ${e}` }); }
 }
 export interface Cursor { ln: number; col: number; lang: string; eol: string; tab: number; }
@@ -121,7 +123,7 @@ export async function openRemote(sid: string, remotePath: string) {
   pending.add(key);
   try {
     const f = await withReconnect(() => invoke<{ content: string; mtime: number | null }>("sftp_read", { session: sid, path: remotePath }), sid);
-    const model = monaco.editor.createModel(f.content, undefined, monaco.Uri.from({ scheme: "sftp", authority: sid, path: remotePath }));
+    const model = monaco.editor.createModel(f.content, undefined, monaco.Uri.from({ scheme: "sftp", authority: sid, path: remotePath })); applyDefaults(model); watchConfig(model);
     docs.set(key, { model, saved: model.getAlternativeVersionId(), remote: { session: sid, path: remotePath, mtime: f.mtime } });
     model.onDidChangeContent(() => { const x = docs.get(key); if (x) setDirty(key, model.getAlternativeVersionId() !== x.saved); });
     const g = getSftp(), suffix = g.order.length > 1 ? ` (${g.sessions[sid]?.name ?? sid})` : "";
@@ -164,3 +166,6 @@ export function toggleEol() {
   m.pushEOL(crlf ? monaco.editor.EndOfLineSequence.LF : monaco.editor.EndOfLineSequence.CRLF);
   const c = getCursor(); if (c) setCursor({ ...c, eol: crlf ? "LF" : "CRLF" });
 }
+
+export async function openFileAt(path: string, line: number, col = 1) { await openFile(path); set({ goto: { path, line, col } }); }
+export const clearGoto = () => set({ goto: null });

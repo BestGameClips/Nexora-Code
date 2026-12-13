@@ -173,9 +173,96 @@ async fn fs_move(state: State<'_, Root>, src: String, dir: String) -> Result<Str
     Ok(clean(&dest))
 }
 
+/// Vrai si `portable.flag` est à côté de l'exécutable (pas de mise à jour automatique dans ce mode).
+#[tauri::command]
+fn is_portable() -> bool {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("portable.flag").exists())).unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn open_in_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+#[cfg(not(windows))]
+fn open_in_browser(_: &str) -> Result<(), String> { Err("Disponible uniquement sous Windows".into()) }
+
+/// N'ouvre que des adresses GitHub (pages de publication).
+#[tauri::command]
+async fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/") || url.chars().any(|c| c.is_control() || c == ' ') { return Err("Adresse refusée".into()); }
+    open_in_browser(&url)
+}
+
+const SKIP_DIRS: [&str; 7] = [".git", "node_modules", "target", "dist", ".next", "__pycache__", "releases"];
+
+fn walk_files(root: &std::path::Path, cap: usize) -> Vec<PathBuf> {
+    let (mut out, mut stack) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() { continue; }
+            if ft.is_dir() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !SKIP_DIRS.contains(&name.as_str()) { stack.push(e.path()); }
+            } else { out.push(e.path()); if out.len() >= cap { return out; } }
+        }
+    }
+    out
+}
+
+fn open_root(state: &State<'_, Root>) -> Result<PathBuf, String> {
+    Ok(state.0.lock().map_err(|e| e.to_string())?.clone().ok_or("Aucun dossier ouvert")?)
+}
+
+/// Liste des fichiers du dossier ouvert (chemins relatifs) pour l'ouverture rapide Ctrl+P.
+#[tauri::command]
+async fn list_files(state: State<'_, Root>) -> Result<Vec<String>, String> {
+    let root = open_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        walk_files(&root, 20_000).into_iter().filter_map(|p| p.strip_prefix(&root).ok().map(|r| r.to_string_lossy().replace('\\', "/"))).collect::<Vec<_>>()
+    }).await.map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct Hit { path: String, rel: String, line: u32, col: u32, text: String }
+#[derive(Serialize)]
+struct SearchOut { hits: Vec<Hit>, files: u32, truncated: bool }
+
+/// Recherche de texte dans le dossier ouvert (fichiers texte < 2 Mo, binaires et dossiers générés ignorés).
+#[tauri::command]
+async fn search_text(state: State<'_, Root>, query: String, case_sensitive: bool, whole_word: bool, use_regex: bool) -> Result<SearchOut, String> {
+    if query.is_empty() { return Ok(SearchOut { hits: vec![], files: 0, truncated: false }); }
+    let root = open_root(&state)?;
+    let pat = if use_regex { query } else { regex::escape(&query) };
+    let pat = if whole_word { format!(r"\b(?:{pat})\b") } else { pat };
+    let re = regex::RegexBuilder::new(&pat).case_insensitive(!case_sensitive).build().map_err(|e| format!("Expression invalide : {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mut hits, mut files, mut truncated) = (Vec::new(), 0u32, false);
+        'outer: for p in walk_files(&root, 50_000) {
+            let Ok(meta) = fs::metadata(&p) else { continue };
+            if meta.len() > 2_000_000 { continue; }
+            let Ok(bytes) = fs::read(&p) else { continue };
+            if bytes[..bytes.len().min(8192)].contains(&0) { continue; }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut found = false;
+            for (i, line) in text.lines().enumerate() {
+                if let Some(m) = re.find(line) {
+                    found = true;
+                    hits.push(Hit { path: clean(&p), rel: clean(p.strip_prefix(&root).unwrap_or(&p)).replace('\\', "/"), line: i as u32 + 1, col: line[..m.start()].chars().count() as u32 + 1, text: line.trim().chars().take(200).collect() });
+                    if hits.len() >= 2000 { truncated = true; files += 1; break 'outer; }
+                }
+            }
+            if found { files += 1; }
+        }
+        SearchOut { hits, files, truncated }
+    }).await.map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
         .manage(Root(Mutex::new(None)))
         .manage(discord::DiscordState(Mutex::new(None)))
         .manage(sftp::TransferState::default())
@@ -186,9 +273,11 @@ fn main() {
                 // Échoue silencieusement sous Windows 10 : le CSS reste opaque par défaut.
                 let _ = window_vibrancy::apply_mica(&w, None);
             }
+            // Mises à jour : un échec (clé absente ou invalide) ne doit jamais empêcher l'application de démarrer.
+            let _ = _app.handle().plugin(tauri_plugin_updater::Builder::new().build());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![load_settings, save_settings, set_root, list_dir, read_file, write_file, create_file, sftp::profiles_list, sftp::profile_save, sftp::profile_delete, sftp::host_forget, sftp::sftp_connect, sftp::sftp_disconnect, sftp::sftp_list, sftp::sftp_read, sftp::sftp_write, fs_copy, fs_move, sftp::sftp_upload, sftp::sftp_download, sftp::transfer_cancel, sftp::local_walk, sftp::local_mkdir_all, sftp::sftp_mkdir_p, fs_mkdir, fs_rename, fs_trash, fs_reveal, sftp::ssh_config_import, sftp::sftp_create_file, sftp::sftp_mkdir, sftp::sftp_rename, sftp::sftp_remove, discord::discord_connect, discord::discord_update, discord::discord_disconnect])
+        .invoke_handler(tauri::generate_handler![load_settings, save_settings, set_root, list_dir, read_file, write_file, create_file, sftp::profiles_list, sftp::profile_save, sftp::profile_delete, sftp::host_forget, sftp::sftp_connect, sftp::sftp_disconnect, sftp::sftp_list, sftp::sftp_read, sftp::sftp_write, fs_copy, fs_move, is_portable, open_url, list_files, search_text, sftp::sftp_upload, sftp::sftp_download, sftp::transfer_cancel, sftp::local_walk, sftp::local_mkdir_all, sftp::sftp_mkdir_p, fs_mkdir, fs_rename, fs_trash, fs_reveal, sftp::ssh_config_import, sftp::sftp_create_file, sftp::sftp_mkdir, sftp::sftp_rename, sftp::sftp_remove, discord::discord_connect, discord::discord_update, discord::discord_disconnect])
         .run(tauri::generate_context!())
         .expect("erreur au lancement de l'application");
 }

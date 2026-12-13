@@ -1,0 +1,32 @@
+name: build-windows
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      VITE_DISCORD_APP_ID: ${{ vars.DISCORD_APP_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - run: npm ci
+      - run: npm run build
+      - run: npx tauri icon app-icon.png
+      - run: npx tauri build --no-bundle
+      - name: Dossier portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item src-tauri/target/release/nexora-code.exe portable/Nexora.exe
+          New-Item portable/portable.flag -ItemType File | Out-Null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexora-code-portable-windows
+          path: portable

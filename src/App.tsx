@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getSettings, subscribe, update, inTauri, type Mode } from "./lib/settings";
 import { register, all, keyOf, runByKeys, fuzzy } from "./lib/commands";
@@ -15,19 +15,28 @@ import { Extensions } from "./Extensions";
 import { extOn } from "./lib/extensions";
 import { buildPresence } from "./lib/presence";
 import { FileIcon } from "./lib/fileicons";
-import { MenuHost } from "./ContextMenu";
+import { MenuHost, openMenu } from "./ContextMenu";
+import { Row, Switch } from "./ui";
+import { UpdateDialog } from "./Updates";
+import { SearchView } from "./SearchView";
+import { QuickOpen } from "./QuickOpen";
+import { WhatsNew } from "./WhatsNew";
+import { showWhatsNew } from "./lib/releases";
+import { toast } from "./lib/toast";
+import { _ } from "./lib/translate";
+import { getUpdater, subscribeUpdater, checkNow, openDialog } from "./lib/updater";
 import { AskHost } from "./Ask";
 import { Toasts } from "./Toasts";
 import { LogPanel } from "./LogPanel";
 import { showPanel } from "./lib/log";
 import { newFileHere } from "./lib/sftpops";
-import { NAME, SHORT } from "./lib/brand";
+import { NAME, SHORT, DISCORD_APP_ID } from "./lib/brand";
 import logo from "./assets/logo@2x.png";
 import { getDiscord, subscribeDiscord } from "./lib/discord";
 
-type View = "explorer" | "settings" | "sftp" | "extensions" | "welcome";
+type View = "explorer" | "settings" | "sftp" | "extensions" | "welcome" | "search";
 const useSettings = () => useSyncExternalStore(subscribe, getSettings);
-const FUTURE: [string, IconName][] = [["Recherche", "search"], ["Git", "git"], ["Débogage", "bug"]];
+const FUTURE: [string, IconName][] = [["Git", "git"], ["Débogage", "bug"]];
 
 export function App() {
   const s = useSettings();
@@ -35,6 +44,7 @@ export function App() {
   const viewRef = useRef(view); viewRef.current = view;
   const [palette, setPalette] = useState(false);
   const [newFile, setNewFile] = useState(false);
+  const [quick, setQuick] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [sysDark, setSysDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
 
@@ -66,6 +76,10 @@ export function App() {
       { id: "ide.markdown.preview", title: "Aperçu Markdown : afficher/masquer", category: "Éditeur", keys: "Ctrl+Shift+V", run: () => { if (extOn("markdown")) update({ mdPreview: !getSettings().mdPreview }); } },
       { id: "ide.discord.toggle", title: "Discord : activer/désactiver la présence", category: "Discord", run: () => update({ discord: { ...getSettings().discord, enabled: !getSettings().discord.enabled } }) },
       { id: "ide.sftp.focus", title: "Afficher SFTP", category: "SFTP", keys: "Ctrl+Shift+Y", run: () => { setView("sftp"); update({ sidebarVisible: true }); } },
+      { id: "ide.quickopen", title: "Ouvrir un fichier…", category: "Recherche", keys: "Ctrl+P", run: () => { if (!extOn("search")) return toast("error", _("L’extension « Recherche et ouverture rapide » est désactivée.")); setQuick(true); } },
+      { id: "ide.search.focus", title: "Rechercher dans les fichiers", category: "Recherche", keys: "Ctrl+Shift+F", run: () => { if (!extOn("search")) return toast("error", _("L’extension « Recherche et ouverture rapide » est désactivée.")); setView("search"); update({ sidebarVisible: true }); } },
+      { id: "ide.whatsnew", title: "Nouveautés", category: "Aide", run: () => void showWhatsNew() },
+      { id: "ide.update.check", title: "Rechercher les mises à jour", category: "Aide", run: () => void checkNow(false) },
       { id: "ide.transfers.show", title: "Afficher les transferts SFTP", category: "SFTP", run: () => showPanel("transfers") },
       { id: "ide.log.show", title: "Afficher le journal", category: "SFTP", run: () => showPanel("log") },
       { id: "ide.sftp.disconnect", title: "Se déconnecter du serveur SFTP", category: "SFTP", run: () => { disconnect(); } },
@@ -115,7 +129,7 @@ export function App() {
   return (
     <div className={"app" + (maximized ? " maxi" : "")}>
       <header className="titlebar" data-tauri-drag-region>
-        <div className="brand" data-tauri-drag-region><img className="logoimg" src={logo} alt="" draggable={false} />{NAME}</div>
+        <div className="tbleft"><div className="brand" data-tauri-drag-region><img className="logoimg" src={logo} alt="" draggable={false} />{NAME}</div><MenuBar /></div>
         <button className="cmdbar" onClick={() => setPalette(true)} aria-label="Ouvrir la palette de commandes">
           <Icon n="search" size={14} /><span>Rechercher ou exécuter une commande</span><kbd>Ctrl+Maj+P</kbd>
         </button>
@@ -128,14 +142,15 @@ export function App() {
       <div className="body">
         <nav className="activity" aria-label="Barre d’activité">
           <button title="Explorateur (Ctrl+Maj+E)" aria-pressed={view === "explorer"} onClick={() => { setView("explorer"); update({ sidebarVisible: true }); }}><Icon n="files" /></button>
+          <button title="Recherche (Ctrl+Maj+F)" aria-pressed={view === "search"} onClick={() => { setView("search"); update({ sidebarVisible: true }); }}><Icon n="search" /></button>
           <button title="SFTP (Ctrl+Maj+Y)" aria-pressed={view === "sftp"} onClick={() => { setView("sftp"); update({ sidebarVisible: true }); }}><Icon n="server" /></button>
           <button title="Extensions (Ctrl+Maj+X)" aria-pressed={view === "extensions"} onClick={() => { setView("extensions"); update({ sidebarVisible: true }); }}><Icon n="ext" /></button>
           {FUTURE.map(([n, ic]) => <button key={n} disabled title={n + " — prévu, pas encore disponible"}><Icon n={ic} /></button>)}
           <button className="bottom" title="Paramètres (Ctrl+,)" aria-pressed={view === "settings"} onClick={() => setView("settings")}><Icon n="gear" /></button>
         </nav>
         {s.sidebarVisible && <><aside className="sidebar" style={{ width: s.sidebarWidth }}>
-          <h2>{view === "sftp" ? "SFTP" : view === "extensions" ? "Extensions" : "Explorateur"}</h2>
-          {view === "sftp" ? <Sftp /> : view === "extensions" ? <Extensions /> : <Explorer />}
+          <h2>{view === "sftp" ? "SFTP" : view === "extensions" ? "Extensions" : view === "search" ? "Recherche" : "Explorateur"}</h2>
+          {view === "sftp" ? <Sftp /> : view === "extensions" ? <Extensions /> : view === "search" ? <SearchView /> : <Explorer />}
         </aside><div className="resizer v" onPointerDown={drag("x")} role="separator" aria-orientation="vertical" /></>}
         <main className="main">
           <div className="editor">
@@ -150,6 +165,9 @@ export function App() {
       <MenuHost />
       <AskHost />
       <Toasts />
+      <UpdateDialog />
+      <WhatsNew />
+      {quick && <QuickOpen onClose={() => setQuick(false)} />}
       {newFile && <NewFile onClose={() => setNewFile(false)} />}
       {palette && <Palette onClose={() => setPalette(false)} />}
     </div>
@@ -157,25 +175,26 @@ export function App() {
 }
 
 
-const Row = ({ title, desc, children }: { title: string; desc?: string; children: React.ReactNode }) => (
-  <div className="srow"><div><div className="st">{title}</div>{desc && <div className="sd">{desc}</div>}</div><div className="sc">{children}</div></div>
-);
-const Switch = ({ on, set, label }: { on: boolean; set: (v: boolean) => void; label: string }) => (
-  <button role="switch" aria-checked={on} aria-label={label} className="switch" onClick={() => set(!on)}><i /></button>
-);
+
+const TABS: [string, string][] = [["general", "Général"], ["themes", "Thèmes"], ["appearance", "Apparence"], ["editor", "Éditeur"], ["discord", "Discord"], ["keys", "Raccourcis"]];
+let lastTab = "general";
+const Tab = ({ t, cur, children }: { t: string; cur: string; children: ReactNode }) => (cur === t ? <>{children}</> : null);
 
 function Settings() {
   const s = useSettings();
+  const up = useSyncExternalStore(subscribeUpdater, getUpdater);
+  const [tab, setTab] = useState(lastTab);
   const modes: [Mode, string][] = [["system", "Système"], ["light", "Clair"], ["dark", "Sombre"]];
   return (
     <div className="page"><h1>Paramètres</h1>
-      <h3>Général</h3>
+      <div className="seg tabsbar" role="tablist" aria-label="Catégories de paramètres">{TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} aria-checked={tab === k} onClick={() => { lastTab = k; setTab(k); }}>{l}</button>)}</div>
+      <Tab t="general" cur={tab}><h3>Général</h3>
       <div className="card">
         <Row title="Langue" desc="Langue de l’interface (français ou anglais)."><div className="seg" role="radiogroup" aria-label="Langue">{(["fr", "en"] as const).map((l) => <button key={l} role="radio" aria-checked={s.language === l} onClick={() => update({ language: l })}>{l === "fr" ? "Français" : "English"}</button>)}</div></Row>
         <Row title="Afficher l’accueil" desc="Quand aucun fichier n’est ouvert."><Switch on={s.showWelcome} set={(v) => update({ showWelcome: v })} label="Afficher l’accueil" /></Row>
       </div>
-      <h3>Thèmes sombres</h3><Gallery base="dark" /><h3>Thèmes clairs</h3><Gallery base="light" />
-      <h3>Apparence</h3>
+      </Tab><Tab t="themes" cur={tab}><h3>Thèmes sombres</h3><Gallery base="dark" /></Tab><Tab t="themes" cur={tab}><h3>Thèmes clairs</h3><Gallery base="light" />
+      </Tab><Tab t="appearance" cur={tab}><h3>Apparence</h3>
       <div className="card">
         <Row title="Thème" desc="Le mode automatique suit Windows.">
           <div className="seg" role="radiogroup" aria-label="Thème">{modes.map(([m, l]) => <button key={m} role="radio" aria-checked={s.mode === m} onClick={() => update({ mode: m })}>{l}</button>)}</div></Row>
@@ -184,24 +203,24 @@ function Settings() {
         <Row title={`Taille du texte (${s.fontSize}px)`}><input type="range" min={10} max={24} value={s.fontSize} onChange={(e) => update({ fontSize: +e.target.value })} /></Row>
         <Row title="Effet Mica" desc="Windows 11 uniquement. Laissez désactivé sous Windows 10."><Switch on={s.mica} set={(v) => update({ mica: v })} label="Effet Mica" /></Row>
       </div>
-      <h3>Fichiers</h3>
+      </Tab><Tab t="general" cur={tab}><h3>Fichiers</h3>
       <div className="card">
         <Row title="Restaurer la session au démarrage" desc="Rouvre le dernier dossier et les onglets enregistrés."><Switch on={s.restoreSession} set={(v) => update({ restoreSession: v })} label="Restaurer la session" /></Row>
         <Row title="Enregistrement automatique" desc="Enregistre les fichiers locaux 1,5 s après la dernière frappe. Jamais appliqué aux fichiers distants."><Switch on={s.autoSave} set={(v) => update({ autoSave: v })} label="Enregistrement automatique" /></Row>
       </div>
-      <h3>Éditeur</h3>
+      </Tab><Tab t="editor" cur={tab}><h3>Éditeur</h3>
       <div className="card">
         <Row title="Numéros de ligne" desc="Affichés dans la marge de gauche."><Switch on={s.lineNumbers} set={(v) => update({ lineNumbers: v })} label="Numéros de ligne" /></Row>
         <Row title="Minimap"><Switch on={s.minimap} set={(v) => update({ minimap: v })} label="Minimap" /></Row>
         <Row title="Retour à la ligne automatique" desc="Raccourci : Alt+Z"><Switch on={s.wordWrap} set={(v) => update({ wordWrap: v })} label="Retour à la ligne" /></Row>
       </div>
-      <h3>Icônes de fichiers</h3>
+      </Tab><Tab t="appearance" cur={tab}><h3>Icônes de fichiers</h3>
       <div className="card"><Row title="Jeu d’icônes" desc={extOn("icons") ? "Badges colorés par langage, ou icônes minimales." : "L’extension « Icônes de fichiers » est désactivée pour cet espace."}>
         <div className="seg" role="radiogroup" aria-label="Jeu d’icônes">{([["badges", "Badges"], ["minimal", "Minimal"], ["none", "Aucun"]] as const).map(([k, l]) => <button key={k} role="radio" aria-checked={s.iconPack === k} onClick={() => update({ iconPack: k })}>{l}</button>)}</div></Row></div>
-      <h3>Discord Rich Presence</h3>
+      </Tab><Tab t="discord" cur={tab}><h3>Discord Rich Presence</h3>
       <div className="card">
         {!extOn("discord") && <p className="sd pad">L’extension est désactivée pour cet espace de travail (onglet Extensions).</p>}
-        <Row title="Identifiant d’application" desc="Créez une application sur discord.com/developers, copiez son « Application ID » (chiffres). Dans Rich Presence → Art Assets, ajoutez une image nommée « nexora »."><input type="text" inputMode="numeric" placeholder="ex. 123456789012345678" value={s.discord.clientId} onChange={(e) => update({ discord: { ...s.discord, clientId: e.target.value } })} /></Row>
+        {!DISCORD_APP_ID && <p className="sd pad">Cette version ne contient pas d’identifiant d’application Discord : la présence est indisponible.</p>}
         <Row title="Activer la présence" desc="Envoie votre activité à l’application Discord ouverte sur ce PC. Désactivez-la ici à tout moment."><Switch on={s.discord.enabled} set={(v) => update({ discord: { ...s.discord, enabled: v }, ...(v ? { extensions: { ...s.extensions, discord: true } } : {}) })} label="Présence Discord" /></Row>
         <Row title="État de la connexion"><DiscordStatusText /></Row>
         <Row title="Afficher le nom du fichier"><Switch on={s.discord.showFile} set={(v) => update({ discord: { ...s.discord, showFile: v } })} label="Nom du fichier" /></Row>
@@ -211,13 +230,26 @@ function Settings() {
         <Row title="Texte personnalisé"><input type="text" maxLength={64} value={s.discord.text} onChange={(e) => update({ discord: { ...s.discord, text: e.target.value } })} /></Row>
         <div className="srow"><PresenceCard /></div>
       </div>
-      <h3>Disposition</h3>
+      </Tab><Tab t="general" cur={tab}><h3>Mises à jour</h3>
+      <div className="card">
+        <Row title="Version actuelle" desc={up.portable ? "Version portable : téléchargez le zip depuis la page de publication, puis remplacez l’exécutable (vos données dans « data » sont conservées)." : "Installée avec l’installateur : les mises à jour se téléchargent et s’installent seules."}><span className="tag">{`v${up.current || "…"}`}</span></Row>
+        <Row title="Rechercher automatiquement au démarrage"><Switch on={s.checkUpdates} set={(v) => update({ checkUpdates: v })} label="Rechercher automatiquement au démarrage" /></Row>
+        <Row title="Canal" desc="Les versions stables publiées sur GitHub Releases."><span className="tag">Stable</span></Row>
+        <Row title="Rechercher des mises à jour" desc={up.state === "none" ? "Vous avez la dernière version" : up.state === "available" ? `Nouvelle version : v${up.version}` : up.state === "error" ? up.message : undefined}>
+          <button className="btn" disabled={up.state === "checking"} onClick={() => void checkNow(false)}>{up.state === "checking" ? "Vérification…" : "Vérifier maintenant"}</button></Row>
+      </div>
+      </Tab><Tab t="editor" cur={tab}><h3>Fichiers de configuration</h3>
+      <div className="card">
+        <Row title="Ajouter .txt aux fichiers sans extension" desc="À la création, par sécurité (Dockerfile, LICENSE, Makefile et fichiers cachés sont exemptés)."><Switch on={s.addTxt} set={(v) => update({ addTxt: v })} label="Ajouter .txt aux fichiers sans extension" /></Row>
+        <Row title="Sauvegarde avant enregistrement (SFTP)" desc="Copie l’ancienne version dans « fichier.nexora-bak » avant d’écraser le fichier sur le serveur."><Switch on={s.backupOnSave} set={(v) => update({ backupOnSave: v })} label="Sauvegarde avant enregistrement" /></Row>
+      </div>
+      </Tab><Tab t="appearance" cur={tab}><h3>Disposition</h3>
       <div className="card"><Row title="Restaurer la disposition" desc="Remet les tailles et l’affichage des panneaux par défaut.">
         <button className="btn" onClick={() => update({ sidebarWidth: 260, panelHeight: 180, sidebarVisible: true, panelVisible: true })}>Restaurer</button></Row></div>
-      <h3>Raccourcis clavier</h3>
+      </Tab><Tab t="keys" cur={tab}><h3>Raccourcis clavier</h3>
       <div className="card">{all().filter((c) => c.keys).map((c) => <Row key={c.id} title={c.title}><span className="keys"><kbd>{c.keys}</kbd>{c.alias?.map((a) => <kbd key={a}>{a}</kbd>)}</span></Row>)}</div>
-      <h3>Raccourcis de l’éditeur</h3>
-      <div className="card">{EDITOR_KEYS.map(([t, k]) => <Row key={t} title={t}><kbd>{k}</kbd></Row>)}</div>
+      </Tab><Tab t="keys" cur={tab}><h3>Raccourcis de l’éditeur</h3>
+      <div className="card">{EDITOR_KEYS.map(([t, k]) => <Row key={t} title={t}><kbd>{k}</kbd></Row>)}</div></Tab>
     </div>
   );
 }
@@ -246,7 +278,8 @@ function StatusBar({ themeName }: { themeName: string }) {
   const c = useSyncExternalStore(subscribeCursor, getCursor);
   const sf = useSyncExternalStore(subscribeSftp, getSftp);
   const dc = useSyncExternalStore(subscribeDiscord, getDiscord);
-  return <footer className="status"><span>{SHORT} v0.1.0</span>{sf.connected && <span>{`SFTP : ${sf.connected.name}`}{sf.order.length > 1 ? ` (+${sf.order.length - 1})` : ""}</span>}{dc.state === "connected" && <span title="Présence Discord active">Discord ●</span>}<span className="grow" />
+  const up = useSyncExternalStore(subscribeUpdater, getUpdater);
+  return <footer className="status"><span>{`${SHORT} v${up.current || "…"}`}</span>{up.state === "available" && <button className="sbtn" onClick={openDialog} title="Nouvelle version">{`↑ v${up.version}`}</button>}{sf.connected && <span>{`SFTP : ${sf.connected.name}`}{sf.order.length > 1 ? ` (+${sf.order.length - 1})` : ""}</span>}{dc.state === "connected" && <span title="Présence Discord active">Discord ●</span>}<span className="grow" />
     {c && <><span>Ln {c.ln}, Col {c.col}</span><span>{c.lang}</span><button className="sbtn" onClick={toggleEol} title="Changer les fins de ligne (LF/CRLF)">{c.eol}</button><span>Espaces : {c.tab}</span></>}<span>{themeName}</span></footer>;
 }
 
@@ -271,4 +304,10 @@ function PresenceCard() {
 function DiscordStatusText() {
   const d = useSyncExternalStore(subscribeDiscord, getDiscord);
   return <span className={"tag" + (d.state === "connected" ? " on" : "")} role="status" title={d.message}>{d.state === "connected" ? "Connecté" : d.state === "connecting" ? "Connexion…" : d.state === "error" ? "Erreur : " + d.message.slice(0, 80) : d.message}</span>;
+}
+
+const MENUS: [string, string[]][] = [["Fichier", ["Fichier"]], ["Affichage", ["Affichage", "Apparence"]], ["Éditeur", ["Éditeur"]], ["Recherche", ["Recherche"]], ["SFTP", ["SFTP"]], ["Aide", ["Aide", "Extensions"]]];
+function MenuBar() {
+  return <nav className="menus" aria-label="Menu principal">{MENUS.map(([label, cats]) => (
+    <button key={label} className="menubtn" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); openMenu(r.left, r.bottom + 2, all().filter((c) => cats.includes(c.category)).map((c) => ({ label: c.title, hint: c.keys, run: c.run }))); }}>{label}</button>))}</nav>;
 }

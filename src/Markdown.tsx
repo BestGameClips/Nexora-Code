@@ -7,6 +7,10 @@ import DOMPurify from "dompurify";
 DOMPurify.addHook("afterSanitizeAttributes", (n) => {
   if (n.tagName === "IMG") { const src = n.getAttribute("src") ?? ""; if (!src.startsWith("data:")) { n.removeAttribute("src"); n.setAttribute("alt", n.getAttribute("alt") || "image bloquée"); } }
 });
+export function MdView({ text }: { text: string }) {
+  const html = DOMPurify.sanitize(marked.parse(text, { async: false }) as string);
+  return <div className="md notes" onClick={(e) => { if ((e.target as HTMLElement).closest("a")) e.preventDefault(); }} dangerouslySetInnerHTML={{ __html: html }} />;
+}
 export function MdPreview({ model }: { model: monaco.editor.ITextModel }) {
   const [html, setHtml] = useState("");
   useEffect(() => {

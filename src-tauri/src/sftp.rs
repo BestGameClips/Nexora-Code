@@ -150,9 +150,20 @@ pub struct WriteRes { mtime: Option<u32> }
 
 /// Écriture en place (les permissions du fichier sont conservées). Refuse d'écraser un fichier modifié sur le serveur sauf `force`.
 #[tauri::command]
-pub async fn sftp_write(state: State<'_, SftpState>, session: String, path: String, content: String, expected_mtime: Option<u32>, force: bool) -> Result<WriteRes, String> {
+pub async fn sftp_write(state: State<'_, SftpState>, session: String, path: String, content: String, expected_mtime: Option<u32>, force: bool, backup: bool) -> Result<WriteRes, String> {
     let s = conn_sftp(&state, &session).await?;
     if !force && expected_mtime.is_some() && s.metadata(path.clone()).await.map_err(es)?.mtime != expected_mtime { return Err("CONFLICT".into()); }
+    // Sauvegarde de l'ancienne version avant de l'écraser (au mieux : un échec n'empêche pas l'enregistrement).
+    if backup {
+        if let Ok(mut old) = s.open_with_flags(path.clone(), OpenFlags::READ).await {
+            let mut buf = Vec::new();
+            if old.read_to_end(&mut buf).await.is_ok() && buf.len() <= 5_000_000 {
+                if let Ok(mut b) = s.open_with_flags(format!("{path}.nexora-bak"), OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE).await {
+                    let _ = b.write_all(&buf).await; let _ = b.shutdown().await;
+                }
+            }
+        }
+    }
     let mut f = s.open_with_flags(path.clone(), OpenFlags::WRITE | OpenFlags::TRUNCATE).await.map_err(es)?;
     f.write_all(content.as_bytes()).await.map_err(es)?;
     f.shutdown().await.map_err(es)?;

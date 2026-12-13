@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getSettings, subscribe, inTauri } from "./settings";
+import { DISCORD_APP_ID } from "./brand";
 import { getDocs, subscribeDocs, basename, getCursor, subscribeCursor } from "./docs";
 import { getSftp, subscribeSftp } from "./sftp";
 import { extOn } from "./extensions";
@@ -23,13 +24,13 @@ async function tick() {
   busy = true;
   try {
     const s = getSettings(), d = s.discord;
-    if (!(inTauri && d.enabled && d.clientId && extOn("discord"))) {
+    if (!(inTauri && d.enabled && DISCORD_APP_ID && extOn("discord"))) {
       if (connected) { connected = false; await invoke("discord_disconnect").catch(() => {}); }
-      return setStatus("off", d.enabled ? "En attente (identifiant manquant ou extension désactivée)" : "Désactivé");
+      return setStatus("off", d.enabled ? (DISCORD_APP_ID ? "En attente (extension désactivée pour cet espace)" : "Indisponible : identifiant d’application Discord non intégré à cette version") : "Désactivé");
     }
     if (!connected) {
       setStatus("connecting", "Connexion à Discord…");
-      try { await invoke("discord_connect", { clientId: d.clientId }); connected = true; lastKey = ""; }
+      try { await invoke("discord_connect", { clientId: DISCORD_APP_ID }); connected = true; lastKey = ""; }
       catch (e) { setStatus("error", String(e)); return schedule(RETRY); }
     }
     const docs = getDocs(), f = getSftp();
